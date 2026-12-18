@@ -2547,3 +2547,158 @@ a.file-chip:focus-visible {
 .message--edit .tool__body .diff {
     margin-bottom: var(--space-2);
 }
+
+/* ── Sidebar fold (user request 18.12.2026, like Claude's): a narrow rail with the expand and New chat icons ── */
+.chat {
+    transition: grid-template-columns 0.18s ease;
+}
+
+.chat__collapse {
+    color: var(--color-text-secondary);
+}
+
+@media (min-width: 901px) {
+    .chat--collapsed {
+        grid-template-columns: 44px minmax(0, 1fr);
+    }
+
+    .chat--collapsed .chat__list {
+        overflow: visible;
+    }
+
+    .chat--collapsed .chat__list > :not(.chat__list-head) {
+        display: none !important;
+    }
+
+    .chat--collapsed .chat__list-head {
+        flex-direction: column;
+        align-items: center;
+    }
+
+    .chat--collapsed .chat__list-head > :not(.chat__collapse):not(.chat__new) {
+        display: none !important;
+    }
+
+    .chat--collapsed .chat__new-label {
+        display: none;
+    }
+}
+
+/* Pinned / Chats titles fold their group */
+.chat__group-toggle {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    border: 0;
+    background: none;
+    cursor: pointer;
+    text-align: left;
+}
+
+.chat__group-toggle:hover {
+    color: var(--color-text-secondary);
+}
+
+.chat__group-chevron {
+    display: inline-block;
+    font-size: 0.8rem;
+    line-height: 1;
+    transition: transform 0.15s ease;
+}
+
+.chat__group-toggle.is-closed .chat__group-chevron {
+    transform: rotate(-90deg);
+}
+
+/* Phones: the list already opens and closes from its row */
+@media (max-width: 900px) {
+    .chat__collapse {
+        display: none;
+    }
+}
+
+/* ── Row menu (user request 18.12.2026, like Claude's sidebar): ⋯ on hover or on the open chat, and a right click ── */
+.chat__row {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+
+.chat__row > .chat__item {
+    padding-right: 34px;
+}
+
+.chat__row-more {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    color: var(--color-text-secondary);
+    opacity: 0;
+    line-height: 1;
+}
+
+.chat__row:hover .chat__row-more,
+.chat__row.is-current .chat__row-more,
+.chat__row-more:focus-visible,
+.chat__row-more[aria-expanded='true'] {
+    opacity: 1;
+}
+
+@media (hover: none) {
+    .chat__row-more {
+        opacity: 0.7;
+    }
+}
+
+.chat__row-menu {
+    position: fixed;
+    right: auto;
+    z-index: 1000;
+    width: 240px;
+    max-height: calc(100dvh - 16px);
+    overflow-y: auto;
+}
+
+.chat__row-menu .chat__menu-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+}
+
+.chat__row-menu .chat__menu-item[disabled] {
+    opacity: 0.45;
+    cursor: default;
+}
+
+.chat__menu-item--danger {
+    color: var(--color-danger, #d64545);
+}
+
+.chat__menu-sub {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.chat__menu-sub[hidden] {
+    display: none;
+}
+
+.chat__menu-item--sub::after {
+    content: '›';
+    float: right;
+    color: var(--color-text-muted);
+}
+
+.chat__menu-sub {
+    padding-left: var(--space-3);
+}
+
+.chat--collapsed .chat__row-more {
+    display: none;
+}

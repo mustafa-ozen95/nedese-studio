@@ -59,6 +59,7 @@
         newAutoCompact: true,
         newThinking: 'low',
         newStepLimit: 0,
+        closedGroups: new Set(),
         translatePrompt: null, // panel-wide prompt translation (null: no settings file)
         presets: [], // assistant presets (GET /chat/presets)
         templates: [], // prompt templates offered under "/" (GET /chat/templates)
@@ -78,6 +79,8 @@
         if (['manual', 'edits', 'auto'].includes(m)) state.newApprovalMode = m;
         const t = localStorage.getItem('chat.thinking');
         if (['none', 'low', 'medium', 'high'].includes(t)) state.newThinking = t;
+        const closed = JSON.parse(localStorage.getItem('chat.closedGroups') ?? '[]');
+        if (Array.isArray(closed)) state.closedGroups = new Set(closed.filter((x) => x === 'pinned' || x === 'chats'));
         const steps = Number(localStorage.getItem('chat.stepLimit'));
         if (Number.isInteger(steps) && steps >= 0 && steps <= 500) state.newStepLimit = steps;
         state.newPreset = localStorage.getItem('chat.preset') ?? '';
@@ -1771,7 +1774,130 @@
             listBox.classList.remove('open');
             select(c.id);
         });
-        return b;
+        // ⋯ on the row and a right click open the chat's own menu, like Claude's sidebar (user request 18.12.2026)
+        b.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            openRowMenu(c, { x: event.clientX, y: event.clientY });
+        });
+        const more = el('button', { type: 'button', class: 'btn btn--ghost btn--icon btn--sm chat__row-more', 'aria-label': 'Chat actions', title: 'Chat actions', 'aria-haspopup': 'menu', 'data-chat-row-more': c.id, text: '⋯' });
+        more.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const r = more.getBoundingClientRect();
+            openRowMenu(c, { x: r.right, y: r.bottom + 4, alignRight: true });
+        });
+        return el('div', { class: `chat__row${c.id === state.current?.id ? ' is-current' : ''}` }, b, more);
+    }
+
+    /*
+     * ── The row menu (user request 18.12.2026, Claude's sidebar menu): pin, rename, copy link / id, fork, move to a
+     * project, export, archive, delete, for any chat in the list without opening it first (rename, fork and delete open it) ──
+     */
+    let rowMenu = null;
+    function closeRowMenu() {
+        rowMenu?.remove();
+        rowMenu = null;
+    }
+    document.addEventListener('click', (event) => {
+        if (rowMenu && !rowMenu.contains(event.target)) closeRowMenu();
+    });
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') closeRowMenu();
+    });
+    window.addEventListener('resize', closeRowMenu);
+    async function copyText(text, message) {
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch {
+            const t = el('textarea', { hidden: false, style: 'position:fixed;opacity:0' });
+            t.value = text;
+            document.body.append(t);
+            t.select();
+            document.execCommand('copy');
+            t.remove();
+        }
+        notify(message, 'success');
+    }
+    async function rowPatch(c, body, message) {
+        try {
+            const r = await api(`/api/v1/chat/${encodeURIComponent(c.id)}`, { method: 'PATCH', body });
+            if (state.current?.id === c.id) {
+                Object.assign(state.current, r.chat);
+                setStatus(state.current);
+            }
+            notify(message, 'success');
+            await loadList();
+        } catch (e) {
+            notify(e.message, 'danger');
+        }
+    }
+    async function rowFork(c) {
+        try {
+            const d = await api(`/api/v1/chat/${encodeURIComponent(c.id)}`);
+            const last = [...(d.chat?.messages ?? [])].reverse().find((m) => m.id);
+            if (!last) throw new Error('This chat has no messages to fork.');
+            const r = await api(`/api/v1/chat/${encodeURIComponent(c.id)}/fork`, { method: 'POST', body: { message: last.id } });
+            notify(r.message ?? 'Forked.', 'success');
+            await loadList();
+            if (r.chat?.id) await select(r.chat.id);
+        } catch (e) {
+            notify(e.message, 'danger');
+        }
+    }
+    function openRowMenu(c, { x, y, alignRight = false }) {
+        closeRowMenu();
+        const item = (text, run, { danger = false, disabled = false } = {}) => {
+            const b = el('button', { type: 'button', class: `chat__menu-item${danger ? ' chat__menu-item--danger' : ''}`, role: 'menuitem', disabled: disabled || null, text });
+            b.addEventListener('click', async (event) => {
+                event.stopPropagation();
+                closeRowMenu();
+                await run();
+            });
+            return b;
+        };
+        const sep = () => el('div', { class: 'chat__menu-separator', role: 'separator' });
+        const link = `${location.origin}${location.pathname}#chat/${c.id}`;
+        const items = [
+            item(c.pinned ? 'Unpin' : 'Pin to the top', () => rowPatch(c, { pinned: !c.pinned }, c.pinned ? 'Unpinned.' : 'Pinned to the top of the list.'), { disabled: c.temporary }),
+            item('Rename', async () => {
+                await select(c.id);
+                startRename();
+            }, { disabled: c.temporary }),
+            item('Copy link', () => copyText(link, 'Link copied.')),
+            sep(),
+            item('Fork', () => rowFork(c)),
+            item('Copy chat ID', () => copyText(c.id, 'Chat ID copied.')),
+        ];
+        if (state.projects.length) {
+            const sub = el('div', { class: 'chat__menu-sub', hidden: true },
+                ...[...state.projects.filter((p) => p.id !== c.project).map((p) => { const b = item(p.name, () => rowPatch(c, { project: p.id }, 'Moved to the project.')); b.setAttribute('translate', 'no'); return b; }),
+                    ...(c.project ? [item('Out of the project', () => rowPatch(c, { project: null }, 'Taken out of the project.'))] : [])]);
+            const head = el('button', { type: 'button', class: 'chat__menu-item chat__menu-item--sub', role: 'menuitem', 'aria-expanded': 'false', text: 'Move to project' });
+            head.addEventListener('click', (event) => {
+                event.stopPropagation();
+                sub.hidden = !sub.hidden;
+                head.setAttribute('aria-expanded', String(!sub.hidden));
+            });
+            items.push(head, sub);
+        }
+        items.push(sep(),
+            item('Export as Markdown', async () => { await select(c.id); exportChat('md'); }),
+            item('Export as JSON', async () => { await select(c.id); exportChat('json'); }),
+            sep(),
+            item(c.archived ? 'Take out of the archive' : 'Archive', () => rowPatch(c, { archived: !c.archived }, c.archived ? 'Taken out of the archive.' : 'Archived: it is out of the list (Archived, under the list).'), { disabled: c.temporary }),
+            item('Delete', async () => {
+                await select(c.id);
+                const f = [...deleteForms].find((x) => x.offsetParent !== null) ?? deleteForms[0];
+                f?.querySelector('[data-chat-delete]')?.click();
+            }, { danger: true }));
+        rowMenu = el('div', { class: 'chat__menu chat__row-menu', role: 'menu' }, ...items);
+        document.body.append(rowMenu);
+        const w = rowMenu.offsetWidth;
+        const h = rowMenu.offsetHeight;
+        const left = Math.max(8, Math.min((alignRight ? x - w : x), window.innerWidth - w - 8));
+        const top = Math.max(8, Math.min(y, window.innerHeight - h - 8));
+        rowMenu.style.left = `${left}px`;
+        rowMenu.style.top = `${top}px`;
+        rowMenu.querySelector('button:not([disabled])')?.focus();
     }
 
     function renderList() {
@@ -1796,8 +1922,28 @@
             back.addEventListener('click', () => showArchive(false));
             items.push(el('div', { class: 'chat__group-head' }, el('span', { text: 'Archived chats' }), back));
         }
-        if (pinned.length) items.push(el('div', { class: 'chat__group-title', text: 'Pinned' }), ...pinned.map(chatItem), ...(shown.length ? [el('div', { class: 'chat__group-title', text: 'Chats' })] : []));
-        items.push(...shown.map(chatItem));
+        // Pinned and Chats fold from their titles like Claude's sidebar (user request 18.12.2026); remembered in this browser
+        const groupTitle = (key, text) => {
+            const open = !state.closedGroups.has(key);
+            const b = el('button', { type: 'button', class: `chat__group-title chat__group-toggle${open ? '' : ' is-closed'}`, 'aria-expanded': String(open) }, el('span', { text }), el('span', { class: 'chat__group-chevron', 'aria-hidden': 'true', text: '⌄' }));
+            b.addEventListener('click', () => {
+                if (state.closedGroups.has(key)) state.closedGroups.delete(key);
+                else state.closedGroups.add(key);
+                try {
+                    localStorage.setItem('chat.closedGroups', JSON.stringify([...state.closedGroups]));
+                } catch {
+                    /* private mode */
+                }
+                state.listSignature = '';
+                renderList();
+            });
+            return b;
+        };
+        if (pinned.length) {
+            items.push(groupTitle('pinned', 'Pinned'), ...(state.closedGroups.has('pinned') ? [] : pinned.map(chatItem)));
+            if (shown.length) items.push(groupTitle('chats', 'Chats'));
+        }
+        if (!pinned.length || !state.closedGroups.has('chats')) items.push(...shown.map(chatItem));
         if (!shown.length && !pinned.length) items.push(el('p', { class: 'text-sm text-muted', text: archive ? 'No archived chats.' : searching ? 'No chats found.' : state.project ? 'No chats in this project yet.' : 'No chats yet.' }));
         listItems.replaceChildren(...items, ...(all && state.next ? [sentinel] : []));
         moreButton.hidden = searching || archive || state.total <= visibleCount();
@@ -4092,6 +4238,27 @@
         f.addEventListener('submit', (event) => event.preventDefault());
     }
     $('[data-chat-list-toggle]', section).addEventListener('click', () => listBox.classList.toggle('open'));
+    // The sidebar folds to a narrow rail on wide screens, like Claude's (user request 18.12.2026); remembered in this browser
+    const chatBox = $('.chat', section);
+    const collapseButton = $('[data-chat-collapse]', section);
+    const setCollapsed = (on) => {
+        chatBox.classList.toggle('chat--collapsed', on);
+        collapseButton.setAttribute('aria-expanded', String(!on));
+        const label = on ? 'Expand the sidebar' : 'Collapse the sidebar';
+        collapseButton.setAttribute('aria-label', label);
+        collapseButton.title = label;
+        try {
+            localStorage.setItem('chat.listCollapsed', on ? '1' : '');
+        } catch {
+            /* private mode */
+        }
+    };
+    try {
+        if (localStorage.getItem('chat.listCollapsed') === '1') setCollapsed(true);
+    } catch {
+        /* private mode */
+    }
+    collapseButton.addEventListener('click', () => setCollapsed(!chatBox.classList.contains('chat--collapsed')));
 
     moreButton.addEventListener('click', () => {
         state.expanded = !state.expanded;

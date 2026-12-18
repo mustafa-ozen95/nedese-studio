@@ -2054,6 +2054,15 @@ export class AgentManager {
         this.save(s);
         continue;
       }
+      // An empty answer (no text, no tool call) is not an end: three times per run the model is sent back to go on
+      // (NVIDIA Nemotron 3 Ultra, 18.12.2026: thinking only, then nothing, in the middle of a long task; the chat stopped
+      // with "(empty answer)")
+      if (!r.calls.length && !String(r.text ?? '').trim() && (s.work.empties ?? 0) < 3) {
+        s.work.empties = (s.work.empties ?? 0) + 1;
+        s.messages.push({ role: 'user', hidden: true, content: '[Your last answer was empty: no text and no tool call. Go on with the task: make the next tool call, or, if the task is done, write the final answer for the user.]', time: new Date().toISOString() });
+        this.save(s);
+        continue;
+      }
       // Finishing right after a failed call: once per run the model is sent back to fix it or say what did not get done
       // (Gemma's redesign script failed and it answered that the page was redesigned; the file was the old one, 08.10.2026)
       const lastResult = s.messages.at(-1);
