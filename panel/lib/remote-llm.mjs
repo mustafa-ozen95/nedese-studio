@@ -467,7 +467,7 @@ export function remoteThinking(body) {
  * set), streamed to onChunk when given. A refused field is changed and the request sent again (adjust). An error
  * answer comes back with code and message like LocalLlm.req; an address that cannot be reached throws LlmError.
  */
-export async function remoteRequest(config, body, { signal = null, onChunk = null } = {}) {
+export async function remoteRequest(config, body, { signal = null, onChunk = null, retry = true } = {}) {
   if (anthropicApi(config.url)) return claudeRequest(config, body, { signal, onChunk });
   let payload = Object.fromEntries(Object.entries(body).filter(([k]) => !LOCAL_FIELDS.includes(k) && k !== 'stream' && k !== 'stream_options'));
   payload.model = config.model;
@@ -481,14 +481,39 @@ export async function remoteRequest(config, body, { signal = null, onChunk = nul
   const done = new Set();
   done.refused = refused;
   let waits = 0;
+  let faults = 0;
+  // whether any of the answer reached the chat: a stream that broke off after that is not sent again (it would show twice)
+  let shown = false;
+  const chunk = onChunk && ((c) => {
+    shown = true;
+    onChunk(c);
+  });
   for (;;) {
     if (signal?.aborted) throw new CancelError();
-    const r = await post(config, payload, signal, onChunk);
+    let r;
+    try {
+      r = await post(config, payload, signal, chunk);
+    } catch (e) {
+      // the address could not be reached or the stream broke off before anything showed: wait and send again
+      if (retry && signal && e instanceof LlmError && !shown && faults < FAULT_WAITS) {
+        await pause(retryDelay(null, faults), signal);
+        faults += 1;
+        continue;
+      }
+      throw e;
+    }
     // Too many requests / overloaded: wait and send again (NVIDIA's free tier answered 429 with two chats at once,
-    // 18.12.2026, and both chats stopped). Retry-After when the server gives one, else 5, 10, 20, 40, then 60 s.
-    if ((r.code === 429 || r.code === 503) && waits < RETRY_WAITS) {
-      await pause(retryDelay(r.retryAfter, waits), signal);
+    // 18.12.2026, and both chats stopped; "Düzelt kalıcı"). Retry-After when the server gives one, else 5, 10, 20, 40,
+    // then 60 s. A chat (it has a signal, so Stop ends the wait) waits as long as it takes; anything else gives up.
+    if (retry && (r.code === 429 || r.code === 503) && (signal || waits < RETRY_WAITS)) {
+      await pause(retryDelay(r.retryAfter, Math.min(waits, 4)), signal);
       waits += 1;
+      continue;
+    }
+    // a gateway error is usually passing too, but not always: tried a limited number of times
+    if (retry && signal && (r.code === 500 || r.code === 502 || r.code === 504) && faults < FAULT_WAITS) {
+      await pause(retryDelay(r.retryAfter, Math.min(faults, 4)), signal);
+      faults += 1;
       continue;
     }
     if (r.code === 400 || r.code === 422) {
@@ -505,6 +530,8 @@ export async function remoteRequest(config, body, { signal = null, onChunk = nul
 
 /** How many times a request refused for load (429, 503) is sent again (about five minutes of waiting in all). */
 const RETRY_WAITS = 8;
+/** How many times a request is sent again after a gateway error (500, 502, 504) or no connection: about 10 minutes. */
+const FAULT_WAITS = 12;
 
 /** Milliseconds to wait before try n+1: the server's Retry-After (seconds or a date, at most 2 minutes), else 5 s doubling up to 60 s. */
 export function retryDelay(retryAfter, n) {
@@ -537,7 +564,7 @@ export async function checkRemote(config, timeoutSec = 60) {
   const signal = AbortSignal.timeout(timeoutSec * 1000);
   let r;
   try {
-    r = await remoteRequest(config, { messages: [{ role: 'user', content: 'Reply with the single word: OK' }], max_tokens: 16, temperature: 0 }, { signal });
+    r = await remoteRequest(config, { messages: [{ role: 'user', content: 'Reply with the single word: OK' }], max_tokens: 16, temperature: 0 }, { signal, retry: false });
   } catch (e) {
     if (signal.aborted) throw new LlmError(`The remote model did not answer within ${timeoutSec} s.`, 504);
     throw e;
