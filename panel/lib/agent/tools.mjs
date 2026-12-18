@@ -1028,13 +1028,13 @@ export const TOOLS = [
       let size = 0;
       for (let i = startedAt - 1; i < Math.min(lines.length, startedAt - 1 + n); i++) {
         const line = `${i + 1}\t${lines[i].length > 500 ? `${lines[i].slice(0, 500)}…` : lines[i]}`;
-        if (part.length && size + line.length > 11000) break;
+        if (part.length && size + line.length > (b.bigContext ? 44000 : 11000)) break;
         part.push(line);
         size += line.length + 1;
       }
       const last = startedAt - 1 + part.length;
       const next = last < lines.length ? `; more: read_file with start_line=${last + 1}` : '';
-      return truncate(`${path}${about}: lines ${startedAt}-${last} of ${lines.length}${next}\n${part.join('\n')}`, 12000);
+      return truncate(`${path}${about}: lines ${startedAt}-${last} of ${lines.length}${next}\n${part.join('\n')}`, b.bigContext ? 48000 : 12000);
     },
   },
   {

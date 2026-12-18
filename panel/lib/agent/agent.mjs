@@ -26,7 +26,7 @@ import { hostname, tmpdir } from 'node:os';
 import { CancelError, UserError } from '../errors.mjs';
 import { LlmError, TEMPERATURE_CAP, THINKING_BUDGET, modelSampling } from '../llm.mjs';
 import { REMOTE_MODEL, learnRemoteContext, remoteContext, remoteReadsImages, remoteRequest } from '../remote-llm.mjs';
-import { APPROVAL_MODES, TOOLS, Processes, WebBrowser, allowRules, allowedBy, cleanRule, planAllows, fileStream, mcpInstructions, mcpTool, messageLanguage, needsApproval, parsePath, sameRule, searchFold, searchWords, sourcePath, terminalText, truncate } from './tools.mjs';
+import { APPROVAL_MODES, TOOLS, Processes, WebBrowser, allowRules, allowedBy, cleanRule, planAllows, fileStream, mcpInstructions, mcpTool, messageLanguage, needsApproval, parsePath, sameRule, searchFold, searchWords, sourcePath, terminalText, truncate, OUTPUT_LIMIT } from './tools.mjs';
 import { McpManager, nativeMcpTools } from './mcp.mjs';
 import { Watchers, durationText, shortTime, tail, watchText } from './background.mjs';
 import { Database } from '../database.mjs';
@@ -2228,7 +2228,10 @@ export class AgentManager {
     const b = this.toolContext(s, signal);
     try {
       const r = await tool.run(input, b);
-      return typeof r === 'string' ? { text: truncate(r, tool.outputLimit) } : { text: truncate(r.text, tool.outputLimit), extra: r.extra };
+      // a model with a large window (200k and up) gets 4 times the output, so a file is not read again and again in
+      // small pieces (user 18.12.2026: "Gereksiz araç çağrısı yapıyor olabilir mi?": one chat read the same file 36 times)
+      const limit = b.bigContext ? (tool.outputLimit ?? OUTPUT_LIMIT) * 4 : tool.outputLimit;
+      return typeof r === 'string' ? { text: truncate(r, limit) } : { text: truncate(r.text, limit), extra: r.extra };
     } catch (e) {
       if (signal.aborted || e instanceof CancelError) throw new CancelError();
       return { text: `Tool error: ${e.message}`, error: true };
@@ -2269,6 +2272,7 @@ export class AgentManager {
       full: s.full,
       signal,
       chat: s,
+      bigContext: this.contextSize(s) >= 200000,
       manager: this,
       processes: this.processes,
       mcp: this.mcpFor(s),
@@ -2520,6 +2524,7 @@ export class AgentManager {
 - Answer in the language of the user's latest message (English message: English answer; Turkish message: Turkish answer), even when notes or tool output are in another language. Short and concrete. Do not ask unnecessary questions; proceed with a reasonable assumption and state it in one sentence.
 - Use only what the task needs. Tools you do not have yet are named under "More tools": add them with load_tools first.
 - A request that needs several steps: keep going with tools until it is done, then a short summary. A simple question gets a direct answer.
+- Calls that do not depend on each other (reading several files, several searches) go together in one step. Read a file whole or in large parts, not a few lines at a time, and do not read again what is still in this conversation.
 - Facts you are not sure of and current information (weather, news, prices, versions, dates): never guess. Use search_web (short keywords; results carry lines read from the pages) and answer only from what the sources say: the exact value and the source site, official and well-known sites first; your own knowledge is older, do not "correct" the sources with it. If the results lack the answer, open a page with fetch_web or search again with other words before saying you could not find it.
 - Pictures: the chat shows them. A photo from the internet: call show_image with query = what it should show, in the user's words (it searches every image source on the web at once, checks the picture and fetches the best; any site will do, the user does not need a particular one), and put the line it returns in your answer. One per picture; several calls give different pictures. Never write an image address yourself and never give only a link. A new picture is made with the panel's image job (panel_api). Never say you are text-only or cannot show or make pictures.
 - When a decision is really the user's, ask with ask_user (2-4 short options) and wait; otherwise decide and say what you assumed.
