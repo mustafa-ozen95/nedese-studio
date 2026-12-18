@@ -58,6 +58,7 @@
         newModel: '',
         newAutoCompact: true,
         newThinking: 'low',
+        newStepLimit: 0,
         translatePrompt: null, // panel-wide prompt translation (null: no settings file)
         presets: [], // assistant presets (GET /chat/presets)
         templates: [], // prompt templates offered under "/" (GET /chat/templates)
@@ -77,6 +78,8 @@
         if (['manual', 'edits', 'auto'].includes(m)) state.newApprovalMode = m;
         const t = localStorage.getItem('chat.thinking');
         if (['none', 'low', 'medium', 'high'].includes(t)) state.newThinking = t;
+        const steps = Number(localStorage.getItem('chat.stepLimit'));
+        if (Number.isInteger(steps) && steps >= 0 && steps <= 500) state.newStepLimit = steps;
         state.newPreset = localStorage.getItem('chat.preset') ?? '';
         state.project = localStorage.getItem('chat.project') ?? '';
     } catch {
@@ -1830,6 +1833,14 @@
     const currentMode = () => state.current?.approvalMode ?? state.newApprovalMode;
     const currentModel = () => state.current?.model ?? state.newModel ?? '';
     const currentThinking = () => state.current?.thinking ?? state.newThinking;
+    // Steps one message may take (user request 18.12.2026: "Sınırsız olsun"); 0 = no limit, the Stop button ends a run
+    const STEP_LIMITS = [
+        [0, 'Unlimited', 'Works until the task is done; Stop ends it'],
+        [40, '40 steps', null],
+        [100, '100 steps', null],
+        [300, '300 steps', null],
+    ];
+    const currentSteps = () => Number(state.current ? state.current.stepLimit ?? 0 : state.newStepLimit ?? 0) || 0;
     /**
      * A model's short name (user report 08.10.2026: "Ternary-Bonsai-2-27B-PQ2_0" pushed Send to the next line): no
      * quantization, no "Ternary-", spaces for dashes, a panel-trained model with its date ("Bonsai 2 27B", "Gemma 4 26B",
@@ -1854,7 +1865,7 @@
 
     function option(group, value, name, note, checked) {
         const radio = el('input', { type: 'radio', name: `chat-${group}`, value, checked });
-        radio.addEventListener('change', () => (group === 'mode' ? chooseMode(value) : group === 'thinking' ? chooseThinking(value) : group === 'preset' ? choosePreset(value) : group === 'project' ? chooseProject(value) : chooseModel(value)));
+        radio.addEventListener('change', () => (group === 'mode' ? chooseMode(value) : group === 'thinking' ? chooseThinking(value) : group === 'steps' ? chooseSteps(Number(value)) : group === 'preset' ? choosePreset(value) : group === 'project' ? chooseProject(value) : chooseModel(value)));
         // a model file or a preset (names the user gave) stays as written; "<name> (remote)" is translated as a pattern
         return el('label', { class: 'chat__option' }, radio, el('span', { class: 'chat__option-text' }, el('span', { class: 'chat__option-name', translate: (group === 'model' || group === 'preset' || group === 'project') && value && value !== REMOTE ? 'no' : null, text: name }), note ? el('span', { class: 'chat__option-note', translate: (group === 'preset' || group === 'project') && value ? 'no' : null, text: note }) : null));
     }
@@ -2427,6 +2438,7 @@
         if (state.remote || model === REMOTE) models.push([REMOTE, modelName(REMOTE), state.remote ? 'Remote · OpenAI-compatible (Settings › Remote model)' : null]);
         if (model && model !== REMOTE && !state.models.some((m) => m.file === model)) models.push([model, `${model} (missing)`, null]);
         const thinking = currentThinking();
+        const steps = currentSteps();
         // replaceChildren writes a null as the text "null" (it showed under the list with only the default model)
         optionsPanel.replaceChildren(...[
             projectGroup(),
@@ -2435,6 +2447,7 @@
             el('div', { class: 'chat__options-group', role: 'radiogroup', 'aria-label': 'Approval mode' }, el('div', { class: 'chat__options-title', text: 'Approval mode' }), ...APPROVAL_MODES.map(([v, n, d]) => option('mode', v, n, d, v === mode))),
             allowGroup(),
             el('div', { class: 'chat__options-group', role: 'radiogroup', 'aria-label': 'Thinking' }, el('div', { class: 'chat__options-title', text: 'Thinking' }), ...THINKING_LEVELS.map(([v, n, d]) => option('thinking', v, n, d, v === thinking))),
+            el('div', { class: 'chat__options-group', role: 'radiogroup', 'aria-label': 'Step limit' }, el('div', { class: 'chat__options-title', text: 'Step limit' }), ...(STEP_LIMITS.some(([v]) => v === steps) ? STEP_LIMITS : [...STEP_LIMITS, [steps, `${steps} steps`, null]]).map(([v, n, d]) => option('steps', String(v), n, d, v === steps))),
             // always shown (user 10.10.2026: "model seçim yok olmuş" with one installed model): which model answers, even without a choice
             el('div', { class: 'chat__options-group', role: 'radiogroup', 'aria-label': 'Text model' }, el('div', { class: 'chat__options-title', text: 'Text model' }), ...models.map(([v, n, d]) => option('model', v, n, d, v === model))),
             temporaryGroup(),
@@ -2450,6 +2463,7 @@
         // the mode always shows (user report 08.10.2026: "Otomatik yazısı gizleniyor": a chat in Allow edits showed nothing)
         parts.push(el('span', { text: APPROVAL_MODES.find(([v]) => v === mode)?.[1] ?? mode }));
         if (thinking !== 'low') parts.push(el('span', { text: `Thinking: ${THINKING_LEVELS.find(([v]) => v === thinking)?.[1] ?? thinking}` }));
+        if (steps > 0) parts.push(el('span', { text: `Step limit ${steps}` }));
         if (model) parts.push(el('span', { translate: model === REMOTE ? null : 'no', text: modelName(model) }));
         optionsLabel.replaceChildren(...parts.flatMap((x, i) => (i ? [' · ', x] : [x])));
         optionsButton.classList.toggle('chat__options-button--auto', mode === 'auto');
@@ -2630,6 +2644,21 @@
         }
         if (state.current) patch({ thinking: level });
         else renderOptions();
+    }
+
+    /** Step limit of this chat (from its next step, also while it runs; 0 = none); remembered for new chats. */
+    async function chooseSteps(n) {
+        state.newStepLimit = n;
+        try {
+            localStorage.setItem('chat.stepLimit', String(n));
+        } catch {
+            /* private mode */
+        }
+        if (state.current) {
+            await patch({ stepLimit: n || null });
+            if (state.current) state.current.stepLimit = n;
+            renderOptions();
+        } else renderOptions();
     }
 
     function chooseModel(model) {
@@ -3433,7 +3462,7 @@
     async function ensureChat() {
         if (state.current) return state.current;
         // with a preset, '' (Default) must stay: null would take the preset's model
-        const r = await api('/api/v1/chat', { method: 'POST', body: { approvalMode: state.newApprovalMode, model: state.newModel || '', autoCompact: state.newAutoCompact, thinking: state.newThinking, preset: state.newPreset || undefined, temporary: state.newTemporary || undefined, project: state.project || undefined } });
+        const r = await api('/api/v1/chat', { method: 'POST', body: { approvalMode: state.newApprovalMode, model: state.newModel || '', autoCompact: state.newAutoCompact, thinking: state.newThinking, stepLimit: state.newStepLimit || undefined, preset: state.newPreset || undefined, temporary: state.newTemporary || undefined, project: state.project || undefined } });
         await select(r.chat.id);
         // the chat count beside the project
         if (r.chat.project) loadProjects();
