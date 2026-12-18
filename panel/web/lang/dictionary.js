@@ -3225,6 +3225,7 @@ globalThis.NedeseDictionary = {
         "The model name looks wrong: write it as the server lists it (e.g. gpt-4o-mini).": "Model adı yanlış görünüyor: sunucunun listelediği gibi yazın (ör. gpt-4o-mini).",
         "The remote model cannot be reached ({0}): {1}": "Uzak modele ulaşılamıyor ({0}): {1}",
         "The remote model's answer broke off: {0}": "Uzak modelin yanıtı yarıda kesildi: {0}",
+        "The remote model sent nothing for {0} minutes ({1})": "Uzak model {0} dakikadır hiçbir şey göndermedi ({1})",
         "The remote model answered HTTP {0}: {1}": "Uzak model HTTP {0} ile yanıt verdi: {1}",
         "The remote model did not answer within {0} s.": "Uzak model {0} s içinde yanıt vermedi.",
         "The GPU is busy with a job; {0} (remote) answers.": "Ekran kartı bir işle meşgul; {0} (uzak) yanıt veriyor.",

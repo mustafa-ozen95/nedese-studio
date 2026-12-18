@@ -56,10 +56,11 @@ function errorText(json, text, status) {
 }
 
 /** Streamed "data:" events of a fetch answer, each as parsed JSON. */
-async function readEvents(stream, onEvent) {
+async function readEvents(stream, onEvent, onPart = null) {
   const decoder = new TextDecoder();
   let buffer = '';
   for await (const part of stream) {
+    onPart?.();
     buffer += decoder.decode(part, { stream: true });
     let i;
     while ((i = buffer.indexOf('\n')) >= 0) {
@@ -77,23 +78,57 @@ async function readEvents(stream, onEvent) {
   }
 }
 
+/**
+ * A server that stops answering is given up on (user 19.12.2026: "Takıldılar mı kontrol et": Kimi on NVIDIA took the
+ * requests and never answered, and three chats waited an hour and a half). A stream that sends nothing for STALL_MS, or
+ * a whole answer that does not come in NO_STREAM_MS, ends as a gateway error, which remoteRequest sends again.
+ */
+export const STALL_MS = 300000;
+const NO_STREAM_MS = 900000;
+
 async function post(config, payload, signal, onChunk) {
   const collector = onChunk ? streamCollector(onChunk) : null;
-  let response;
+  const inner = new AbortController();
+  const cancel = () => inner.abort();
+  if (signal?.aborted) throw new CancelError();
+  signal?.addEventListener?.('abort', cancel, { once: true });
+  let stalled = false;
+  let timer = null;
+  const arm = (ms) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      stalled = true;
+      inner.abort();
+    }, ms);
+  };
+  const quiet = () => new LlmError(`The remote model sent nothing for ${Math.round((collector ? STALL_MS : NO_STREAM_MS) / 60000)} minutes (${config.url})`, 504);
+  arm(collector ? STALL_MS : NO_STREAM_MS);
   try {
-    response = await fetch(`${config.url}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: collector ? 'text/event-stream' : 'application/json', ...(config.key ? { Authorization: `Bearer ${config.key}` } : {}) },
-      body: JSON.stringify(payload),
-      signal,
-    });
-  } catch (e) {
-    if (signal?.aborted) throw new CancelError();
-    throw new LlmError(`The remote model cannot be reached (${config.url}): ${e.cause?.code ?? e.cause?.message ?? e.message}`, 503);
+    let response;
+    try {
+      response = await fetch(`${config.url}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: collector ? 'text/event-stream' : 'application/json', ...(config.key ? { Authorization: `Bearer ${config.key}` } : {}) },
+        body: JSON.stringify(payload),
+        signal: inner.signal,
+      });
+    } catch (e) {
+      if (signal?.aborted) throw new CancelError();
+      if (stalled) throw quiet();
+      throw new LlmError(`The remote model cannot be reached (${config.url}): ${e.cause?.code ?? e.cause?.message ?? e.message}`, 503);
+    }
+    return await answer(response, collector, signal, onChunk, () => stalled, quiet, () => collector && arm(STALL_MS));
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener?.('abort', cancel);
   }
+}
+
+async function answer(response, collector, signal, onChunk, isStalled, quiet, alive) {
   try {
     if (response.status === 200 && collector && /event-stream/i.test(response.headers.get('content-type') ?? '')) {
-      await readEvents(response.body, (j) => collector.event(j));
+      await readEvents(response.body, (j) => collector.event(j), alive);
+      if (isStalled()) throw quiet();
       return { code: 200, json: collector.result() };
     }
     const text = await response.text();
@@ -112,6 +147,8 @@ async function post(config, payload, signal, onChunk) {
     return { code: 200, json };
   } catch (e) {
     if (signal?.aborted) throw new CancelError();
+    if (isStalled()) throw quiet();
+    if (e instanceof LlmError) throw e;
     throw new LlmError(`The remote model's answer broke off: ${e.message}`, 502);
   }
 }
