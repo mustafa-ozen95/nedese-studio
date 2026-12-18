@@ -103,7 +103,7 @@ async function post(config, payload, signal, onChunk) {
     } catch {
       /* not JSON: the text is the error */
     }
-    if (response.status !== 200) return { code: response.status, json: { error: { message: errorText(json, text, response.status) } } };
+    if (response.status !== 200) return { code: response.status, retryAfter: response.headers.get('retry-after'), json: { error: { message: errorText(json, text, response.status) } } };
     if (!Array.isArray(json?.choices)) return { code: 502, json: { error: { message: `no answer in its reply: ${String(text).slice(0, 200)}` } } };
     // a server that does not stream sent the whole answer at once: it still shows in the chat
     const message = json.choices[0]?.message;
@@ -384,7 +384,7 @@ async function postClaude(config, payload, signal, onChunk) {
     } catch {
       /* not JSON: the text is the error */
     }
-    if (response.status !== 200) return { code: response.status, json: { error: { message: errorText(json, text, response.status) } } };
+    if (response.status !== 200) return { code: response.status, retryAfter: response.headers.get('retry-after'), json: { error: { message: errorText(json, text, response.status) } } };
     if (!Array.isArray(json?.content)) return { code: 502, json: { error: { message: `no answer in its reply: ${String(text).slice(0, 200)}` } } };
     const answer = claudeAnswer(json);
     const message = answer.choices[0].message;
@@ -480,9 +480,17 @@ export async function remoteRequest(config, body, { signal = null, onChunk = nul
   payload = onChunk ? { ...payload, stream: true, stream_options: { include_usage: true } } : { ...payload, stream: false };
   const done = new Set();
   done.refused = refused;
+  let waits = 0;
   for (;;) {
     if (signal?.aborted) throw new CancelError();
     const r = await post(config, payload, signal, onChunk);
+    // Too many requests / overloaded: wait and send again (NVIDIA's free tier answered 429 with two chats at once,
+    // 18.12.2026, and both chats stopped). Retry-After when the server gives one, else 5, 10, 20, 40, then 60 s.
+    if ((r.code === 429 || r.code === 503) && waits < RETRY_WAITS) {
+      await pause(retryDelay(r.retryAfter, waits), signal);
+      waits += 1;
+      continue;
+    }
     if (r.code === 400 || r.code === 422) {
       const next = adjust(payload, r.json.error.message, done);
       if (next) {
@@ -493,6 +501,34 @@ export async function remoteRequest(config, body, { signal = null, onChunk = nul
     if (r.code !== 200) r.json.error.message = `The remote model answered HTTP ${r.code}: ${r.json.error.message}`;
     return r;
   }
+}
+
+/** How many times a request refused for load (429, 503) is sent again (about five minutes of waiting in all). */
+const RETRY_WAITS = 8;
+
+/** Milliseconds to wait before try n+1: the server's Retry-After (seconds or a date, at most 2 minutes), else 5 s doubling up to 60 s. */
+export function retryDelay(retryAfter, n) {
+  const sec = Number(retryAfter);
+  if (retryAfter != null && retryAfter !== '' && Number.isFinite(sec)) return Math.min(120, Math.max(1, sec)) * 1000;
+  const at = retryAfter ? Date.parse(retryAfter) : NaN;
+  if (Number.isFinite(at)) return Math.min(120000, Math.max(1000, at - Date.now()));
+  return Math.min(60000, 5000 * 2 ** n) + Math.floor(Math.random() * 1000);
+}
+
+/** A wait the chat's Stop ends at once. */
+function pause(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new CancelError());
+    const t = setTimeout(() => {
+      signal?.removeEventListener?.('abort', stop);
+      resolve();
+    }, ms);
+    const stop = () => {
+      clearTimeout(t);
+      reject(new CancelError());
+    };
+    signal?.addEventListener?.('abort', stop, { once: true });
+  });
 }
 
 /** Settings › Remote model › Test: a short question; the answer's text and how long it took. */
