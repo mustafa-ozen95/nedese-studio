@@ -149,6 +149,8 @@ const claudeModel = (config) => Boolean(config?.url && anthropicApi(config.url) 
 const learned = new Map();
 const contextKey = (config) => `${config?.url ?? ''}|${config?.model ?? ''}`;
 const PROBE_MAX = 100000000;
+/** How long a probe that failed for a passing reason waits before it is tried again. */
+const CONTEXT_RETRY_MS = 120000;
 
 /** The window named in a server's error text, or null. Output-only limits ("completion tokens") are not taken. */
 export function contextFromError(text) {
@@ -171,7 +173,13 @@ export function contextFromError(text) {
 export async function learnRemoteContext(config, timeoutMs = 20000) {
   if (!config?.url || !config?.model || claudeModel(config) || anthropicApi(config.url)) return remoteContext(config);
   const key = contextKey(config);
-  if (learned.has(key)) return learned.get(key);
+  const had = learned.get(key);
+  // a probe that failed for a passing reason (429, server error, no connection) is tried again after a while: the
+  // window was read as unknown for good after a 429 at a restart, and three NVIDIA chats ran on a 32k window with
+  // auto compact again and again (user 18.12.2026: "context niye düşük bunun, 3 sohbette kağnı gibi")
+  if (had?.retryAt) {
+    if (Date.now() < had.retryAt) return null;
+  } else if (learned.has(key)) return had;
   const job = (async () => {
     try {
       const response = await fetch(`${config.url}/chat/completions`, {
@@ -186,15 +194,17 @@ export async function learnRemoteContext(config, timeoutMs = 20000) {
       try {
         json = JSON.parse(text);
       } catch {}
-      return contextFromError(errorText(json, text, response.status)) ?? contextFromError(text);
+      const n = contextFromError(errorText(json, text, response.status)) ?? contextFromError(text);
+      if (n == null && (response.status === 429 || response.status >= 500)) return { retryAt: Date.now() + CONTEXT_RETRY_MS };
+      return n;
     } catch {
-      return null;
+      return { retryAt: Date.now() + CONTEXT_RETRY_MS };
     }
   })();
   learned.set(key, job);
   const n = await job;
   learned.set(key, n);
-  return n;
+  return typeof n === 'number' ? n : null;
 }
 
 /** The context window of a remote model when it is known (Claude, or learned from the server), else null (the local model's is used). */
@@ -202,7 +212,7 @@ export function remoteContext(config) {
   if (claudeModel(config)) return CLAUDE_CONTEXT;
   if (!config) return null;
   const v = learned.get(contextKey(config));
-  if (v === undefined && config.url && config.model) learnRemoteContext(config).catch(() => {});
+  if ((v === undefined || (v?.retryAt && Date.now() >= v.retryAt)) && config.url && config.model) learnRemoteContext(config).catch(() => {});
   return typeof v === 'number' ? v : null;
 }
 
