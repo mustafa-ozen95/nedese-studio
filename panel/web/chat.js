@@ -502,6 +502,7 @@
     function append(node, { force = false } = {}) {
         $('[data-chat-empty]', messagesBox)?.remove();
         messagesBox.append(node);
+        groupActivity();
         scrollToBottom(force);
     }
 
@@ -1219,8 +1220,18 @@
     const mcpName = (name) => /^mcp__(.+?)__(.+)$/.exec(String(name ?? ''));
     const toolLabel = (name) => TOOL_LABELS[name] ?? (mcpName(name) ? `${mcpName(name)[1]} · ${mcpName(name)[2]}` : String(name ?? ''));
 
+    /** A path under the chat's working folder, written relative to it (user 18.12.2026: "sendeki gibi yap"). */
+    function relPath(p) {
+        const s = String(p ?? '');
+        const cwd = String(state.current?.cwd ?? '').replace(/[\\/]+$/, '');
+        if (cwd && s.toLowerCase().startsWith(cwd.toLowerCase()) && (s.length === cwd.length || /[\\/]/.test(s[cwd.length]))) return s.slice(cwd.length + 1) || '.';
+        return s;
+    }
+
     function shortInput(name, input) {
         if (!input || typeof input !== 'object') return '';
+        if (name === 'search_file') return `${input.pattern ?? ''}${input.file_pattern ? ` · ${input.file_pattern}` : ''}${input.path ? ` · ${relPath(input.path)}` : ''}`;
+        if (['read_file', 'list_file', 'write_file', 'edit_file', 'delete_file'].includes(name) && input.path) return relPath(input.path);
         if (name === 'panel_api') return `${input.method ?? 'GET'} ${input.path ?? ''}${input.body?.type ? ` · ${input.body.type}` : ''}`;
         if (name === 'call_mcp') return `${input.server ?? ''} · ${input.tool ?? ''}`;
         if (name === 'add_mcp_server') return `${input.name ?? ''}${input.remove ? ' · remove' : input.url ? ` · ${input.url}` : input.command ? ` · ${[input.command, ...(input.args ?? [])].join(' ')}` : ''}`;
@@ -1288,14 +1299,125 @@
         const status = el('span', { class: 'badge badge--blue', text: 'Running' });
         const body = el('div', { class: 'tool__body' }, el('div', { class: 'text-sm text-muted', text: 'Input' }), el('pre', { translate: 'no', text: JSON.stringify(call.input ?? {}, null, 2) }));
         const outputs = el('div', { class: 'tool__outputs', hidden: true });
+        const nameEl = el('span', { class: 'tool__name', title: call.name, translate: mcpName(call.name) ? 'no' : null, text: toolLabel(call.name) });
         const card = el('details', { class: 'tool' },
-            el('summary', {}, el('span', { class: 'tool__name', title: call.name, translate: mcpName(call.name) ? 'no' : null, text: toolLabel(call.name) }), el('span', { class: 'tool__summary', translate: 'no', text: shortInput(call.name, call.input) }), status),
+            el('summary', {}, nameEl, el('span', { class: 'tool__summary', translate: 'no', text: shortInput(call.name, call.input) }), status),
             body);
-        const wrap = el('div', { class: 'message message--assistant' }, card, outputs);
-        wrap.toolParts = { status, body, outputs, card, running: true };
+        const wrap = el('div', { class: 'message message--assistant message--tool' }, card, outputs);
+        wrap.toolParts = { status, body, outputs, card, nameEl, running: true };
+        wrap.toolName = call.name;
+        wrap.toolInput = call.input;
         state.toolCards.set(call.id, wrap);
         state.toolCalls.set(call.id, { name: call.name, input: call.input });
         return wrap;
+    }
+
+    /*
+     * ── Activity groups (user request 18.12.2026: "okuma arama yazma çok kullanışlı değil, sendeki gibi yap"): like
+     * Claude Code, consecutive reads, listings and searches (with the thinking between them) fold into one line such as
+     * "Read 5 files, listed 2 folders, 3 searches"; while one runs, the line shows it. Opening the line shows each step.
+     * Edits, commands and everything else stay as their own rows. ──
+     */
+    // every step between two answers folds into one card (like Claude Code); only these stay apart: a plan to approve, a
+    // question to answer, and tools whose point is a picture or file shown in the chat
+    const APART_TOOLS = new Set(['present_plan', 'ask_user', 'show_image', 'look_image', 'search_images', 'download', 'add_upload', 'wait_job']);
+    const isThinkingOnly = (n) => n.classList.contains('message--assistant') && !n.classList.contains('message--live') && !n.toolParts && n.childElementCount === 1 && n.firstElementChild?.classList.contains('message__thinking');
+    const isQuiet = (n) => Boolean(n?.classList) && !n.classList.contains('activity') && (n.toolParts ? !APART_TOOLS.has(n.toolName) : isThinkingOnly(n));
+    const ACTIVITY_KINDS = [
+        ['read_file', 'Read 1 file', 'Read {0} files'],
+        ['list_file', 'Listed 1 folder', 'Listed {0} folders'],
+        ['search_file', '1 search', '{0} searches'],
+        ['edit_file', 'Edited 1 file', 'Edited {0} files'],
+        ['write_file', 'Wrote 1 file', 'Wrote {0} files'],
+        ['delete_file', 'Deleted 1 file', 'Deleted {0} files'],
+        ['run_command', 'Ran 1 command', 'Ran {0} commands'],
+        ['run_ssh', 'Ran 1 command', 'Ran {0} commands'],
+        ['search_web', '1 web search', '{0} web searches'],
+        ['fetch_web', 'Read 1 web page', 'Read {0} web pages'],
+    ];
+    /** A finished step's name on its row, in the past tense (Claude Code: "Read", "Edited", "Ran"). */
+    const PAST_LABELS = { read_file: 'Read', list_file: 'Listed', search_file: 'Searched', edit_file: 'Edited', write_file: 'Wrote', delete_file: 'Deleted', run_command: 'Ran', run_ssh: 'Ran on server', search_web: 'Searched the web', fetch_web: 'Read page', command_output: 'Read output', load_tools: 'Loaded tools', load_skill: 'Loaded skill' };
+
+    function activityGroup() {
+        const parts = el('span', { class: 'activity__parts' });
+        const now = el('span', { class: 'activity__now', translate: 'no' });
+        const time = el('span', { class: 'activity__time' });
+        const body = el('div', { class: 'activity__body' });
+        const g = el('details', { class: 'activity' }, el('summary', {}, parts, now, time), body);
+        Object.assign(g, { activityParts: parts, activityNow: now, activityTime: time, activityBody: body, activityStart: Date.now() });
+        return g;
+    }
+
+    const elapsed = (s) => (s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`);
+
+    function updateActivity(g) {
+        const tools = [...g.activityBody.children].filter((n) => n.toolParts);
+        const count = new Map();
+        for (const t of tools) {
+            const kind = ACTIVITY_KINDS.find(([k]) => k === t.toolName);
+            const key = kind ? kind[1] : 'other';
+            count.set(key, { kind, n: (count.get(key)?.n ?? 0) + 1 });
+        }
+        const pieces = [];
+        for (const [key, { kind, n }] of count) if (key !== 'other') pieces.push(n === 1 ? kind[1] : kind[2].replace('{0}', n));
+        const other = count.get('other')?.n;
+        if (other) pieces.push(other === 1 ? '1 other step' : '{0} other steps'.replace('{0}', other));
+        const spans = [];
+        // "Read 2 files, edited 1 file, ran 3 commands": only the first piece starts with a capital
+        pieces.forEach((p, i) => {
+            if (i) spans.push(el('span', { text: ', ' }));
+            spans.push(el('span', { text: i ? p.charAt(0).toLowerCase() + p.slice(1) : p }));
+        });
+        const failed = tools.filter((t) => t.toolParts.status.classList.contains('badge--red')).length;
+        if (failed) spans.push(el('span', { text: ' · ' }), el('span', { class: 'activity__failed', text: failed === 1 ? '1 failed' : '{0} failed'.replace('{0}', failed) }));
+        // the edits of the card added up, as on Claude Code's rows
+        const edits = tools.map((t) => t.toolEdit).filter(Boolean);
+        if (edits.length) spans.push(el('span', { text: ' ' }), diffStat(edits.reduce((a, e) => a + (e.added ?? 0), 0), edits.reduce((a, e) => a + (e.removed ?? 0), 0)));
+        g.activityParts.replaceChildren(...spans);
+        const running = tools.filter((t) => t.toolParts.running).at(-1);
+        g.classList.toggle('activity--running', Boolean(running));
+        g.activityNow.textContent = running ? `${toolLabel(running.toolName)} ${shortInput(running.toolName, running.toolInput)}` : '';
+        // the time from the card's first step to its last result (or now, while a step runs); none for an old chat
+        const secs = tools.reduce((a, t) => a + (t.toolDuration ?? 0), 0);
+        g.activityTime.textContent = running ? elapsed(Math.round((Date.now() - g.activityStart) / 1000)) : secs ? elapsed(Math.round(secs)) : '';
+        clearTimeout(g.activityTimer);
+        if (running && g.isConnected) g.activityTimer = setTimeout(() => updateActivity(g), 1000);
+    }
+
+    /** Folds runs of steps (one tool or more) into activity cards; a group takes the quiet steps that follow it. */
+    function groupActivity() {
+        const kids = [...messagesBox.children];
+        let i = 0;
+        while (i < kids.length) {
+            const n = kids[i];
+            if (n.classList.contains('activity')) {
+                let j = i + 1;
+                while (j < kids.length && isQuiet(kids[j])) {
+                    const x = kids[j++];
+                    n.activityBody.append(x);
+                    if (x.toolParts?.outputs && !x.toolParts.outputs.hidden) n.after(x.toolParts.outputs);
+                }
+                updateActivity(n);
+                i = j;
+                continue;
+            }
+            if (!isQuiet(n)) {
+                i++;
+                continue;
+            }
+            let j = i;
+            while (j < kids.length && isQuiet(kids[j])) j++;
+            const run = kids.slice(i, j);
+            if (run.some((x) => x.toolParts)) {
+                const g = activityGroup();
+                n.before(g);
+                g.activityBody.append(...run);
+                // pictures and files the steps made stay under the card, in sight
+                g.after(...run.map((x) => x.toolParts?.outputs).filter((o) => o && !o.hidden));
+                updateActivity(g);
+            }
+            i = j;
+        }
     }
 
     /** The colored lines of an edit's diff (null when it has none). */
@@ -1423,20 +1545,34 @@
         }
         const wrap = state.toolCards.get(id);
         if (!wrap) return;
-        const { status, body, outputs } = wrap.toolParts;
+        const { status, body, outputs, nameEl } = wrap.toolParts;
         wrap.toolParts.running = false;
+        wrap.toolDuration = Number(duration) || 0;
+        if (!error && PAST_LABELS[wrap.toolName]) nameEl.textContent = PAST_LABELS[wrap.toolName];
         status.className = `badge ${error ? 'badge--red' : 'badge--green'}`;
         status.textContent = error ? 'Error' : duration ? `Done · ${duration} s` : 'Done';
         body.append(el('div', { class: 'text-sm text-muted', text: 'Result' }), el('pre', { translate: 'no', text: String(text ?? '') }));
-        if (extra?.edit || extra?.artifact) {
+        // an edit (like Claude Code): "+N −M" on its row, the diff when the row is opened
+        if (extra?.edit) {
+            status.before(diffStat(extra.edit.added ?? 0, extra.edit.removed ?? 0));
+            body.prepend(diffView(extra.edit));
+            wrap.classList.add('message--edit');
+            wrap.toolEdit = extra.edit;
+        }
+        if (!error && extra?.artifact) {
             outputs.hidden = false;
-            outputs.replaceChildren(...[extra.edit ? diffView(extra.edit) : null, !error && extra.artifact ? artifactCard(extra.artifact) : null].filter(Boolean));
+            outputs.replaceChildren(artifactCard(extra.artifact));
             scrollToBottom();
         }
+        const group = wrap.closest('.activity');
+        if (group) updateActivity(group);
+        // a picture, file or artifact the step made stays in sight: under the card, not folded inside it
+        if (group && !outputs.hidden) group.after(outputs);
         const files = extra?.outputs ?? [];
         if (files.length) {
             outputs.hidden = false;
             outputs.replaceChildren(...files.slice(0, 8).map((o) => media(o.url)));
+            wrap.closest('.activity')?.after(outputs);
             scrollToBottom();
         }
     }
@@ -1564,6 +1700,7 @@
         state.turnEdits = turn;
         messagesBox.replaceChildren(...(nodes.length ? nodes : [emptyState()]));
         for (const m of chat.messages ?? []) if (m.role === 'tool') toolResult(m.toolId, { text: m.content, extra: m.extra, error: m.error, duration: m.duration });
+        groupActivity();
         if (chat.approval) messagesBox.append(approvalCard(chat.approval));
         if (chat.question) messagesBox.append(questionCard(chat.question));
         // the answer being written right now (the stream was closed while another section was open, or reconnected)

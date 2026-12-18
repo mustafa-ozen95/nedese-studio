@@ -140,9 +140,70 @@ export function anthropicApi(url) {
 /** A Claude model on the Messages API (DeepSeek's Anthropic endpoint speaks it too, with its own models). */
 const claudeModel = (config) => Boolean(config?.url && anthropicApi(config.url) && /claude/i.test(config.model ?? ''));
 
-/** The context window of a remote model when it is known (Claude), else null (the local model's is used). */
+/**
+ * Context windows learned from the server (user request 18.12.2026: "bu bir api contexti buna göre ayarlamalı otomatik").
+ * Most OpenAI-compatible servers do not list the window in /models, but they name it when max_tokens is too large
+ * (NVIDIA NIM: "Max tokens must not exceed 1048576"; vLLM/OpenAI: "maximum context length is 131072 tokens").
+ * Key: address + model; value: a number, null (not found), or a pending promise.
+ */
+const learned = new Map();
+const contextKey = (config) => `${config?.url ?? ''}|${config?.model ?? ''}`;
+const PROBE_MAX = 100000000;
+
+/** The window named in a server's error text, or null. Output-only limits ("completion tokens") are not taken. */
+export function contextFromError(text) {
+  const s = String(text ?? '');
+  if (/completion tokens|output tokens/i.test(s)) return null;
+  const patterns = [
+    /maximum context length is\s*(\d+)/i,
+    /max_model_len[^0-9]{0,20}(\d+)/i,
+    /context (?:window|length|size)[^0-9]{0,30}(\d+)/i,
+    /max(?:imum)?[ _]?tokens?[^0-9]{0,40}?(?:exceed|than|be at most|<=?)\s*(\d+)/i,
+  ];
+  for (const re of patterns) {
+    const n = Number(re.exec(s)?.[1]);
+    if (Number.isFinite(n) && n >= 2048 && n < PROBE_MAX) return n;
+  }
+  return null;
+}
+
+/** Asks the server its window once per address + model (a tiny request with an oversized max_tokens) and remembers it. */
+export async function learnRemoteContext(config, timeoutMs = 20000) {
+  if (!config?.url || !config?.model || claudeModel(config) || anthropicApi(config.url)) return remoteContext(config);
+  const key = contextKey(config);
+  if (learned.has(key)) return learned.get(key);
+  const job = (async () => {
+    try {
+      const response = await fetch(`${config.url}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(config.key ? { Authorization: `Bearer ${config.key}` } : {}) },
+        body: JSON.stringify({ model: config.model, messages: [{ role: 'user', content: 'Reply with OK.' }], max_tokens: PROBE_MAX, stream: false }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const text = await response.text();
+      if (response.ok) return null;
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {}
+      return contextFromError(errorText(json, text, response.status)) ?? contextFromError(text);
+    } catch {
+      return null;
+    }
+  })();
+  learned.set(key, job);
+  const n = await job;
+  learned.set(key, n);
+  return n;
+}
+
+/** The context window of a remote model when it is known (Claude, or learned from the server), else null (the local model's is used). */
 export function remoteContext(config) {
-  return claudeModel(config) ? CLAUDE_CONTEXT : null;
+  if (claudeModel(config)) return CLAUDE_CONTEXT;
+  if (!config) return null;
+  const v = learned.get(contextKey(config));
+  if (v === undefined && config.url && config.model) learnRemoteContext(config).catch(() => {});
+  return typeof v === 'number' ? v : null;
 }
 
 /** Whether the remote model is sent the images of a chat (Claude reads them; for other servers it is not known). */
@@ -372,7 +433,33 @@ function adjust(payload, message, done) {
     done.add('options');
     return without('stream_options');
   }
+  if (!done.has('effort') && payload.reasoning_effort !== undefined && /reasoning_effort/.test(message)) {
+    done.add('effort');
+    done.refused?.add('reasoning_effort');
+    return without('reasoning_effort');
+  }
+  if (!done.has('kwargs') && payload.chat_template_kwargs !== undefined && /chat_template_kwargs/.test(message)) {
+    done.add('kwargs');
+    done.refused?.add('chat_template_kwargs');
+    return without('chat_template_kwargs');
+  }
   return null;
+}
+
+/**
+ * The chat's thinking level for an OpenAI-style remote model: off as enable_thinking false (NVIDIA Nemotron 3 Ultra
+ * then answers without reasoning_content), on as reasoning_effort from the budget (1024 low, 3072 medium, 8192 high).
+ * A provider that refuses either field gets the request again without it (adjust).
+ */
+/** Thinking fields a server refused once (url|model): not sent to it again, so it costs one extra request only. */
+const refusedFields = new Map();
+
+export function remoteThinking(body) {
+  const on = body?.chat_template_kwargs?.enable_thinking;
+  if (on === false) return { chat_template_kwargs: { enable_thinking: false } };
+  const budget = Number(body?.thinking_budget_tokens) || 0;
+  if (on !== true || budget <= 0) return {};
+  return { chat_template_kwargs: { enable_thinking: true }, reasoning_effort: budget <= 1024 ? 'low' : budget > 3072 ? 'high' : 'medium' };
 }
 
 /**
@@ -384,10 +471,15 @@ export async function remoteRequest(config, body, { signal = null, onChunk = nul
   if (anthropicApi(config.url)) return claudeRequest(config, body, { signal, onChunk });
   let payload = Object.fromEntries(Object.entries(body).filter(([k]) => !LOCAL_FIELDS.includes(k) && k !== 'stream' && k !== 'stream_options'));
   payload.model = config.model;
+  const refusedKey = `${config.url}|${config.model}`;
+  if (!refusedFields.has(refusedKey)) refusedFields.set(refusedKey, new Set());
+  const refused = refusedFields.get(refusedKey);
+  for (const [k, v] of Object.entries(remoteThinking(body))) if (!refused.has(k)) payload[k] = v;
   // the local model's thinking stays here (DeepSeek refuses a message that carries reasoning_content)
   if (Array.isArray(payload.messages)) payload.messages = payload.messages.map(({ reasoning_content: _r, ...m }) => m);
   payload = onChunk ? { ...payload, stream: true, stream_options: { include_usage: true } } : { ...payload, stream: false };
   const done = new Set();
+  done.refused = refused;
   for (;;) {
     if (signal?.aborted) throw new CancelError();
     const r = await post(config, payload, signal, onChunk);

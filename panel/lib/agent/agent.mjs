@@ -25,7 +25,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { hostname, tmpdir } from 'node:os';
 import { CancelError, UserError } from '../errors.mjs';
 import { LlmError, TEMPERATURE_CAP, THINKING_BUDGET, modelSampling } from '../llm.mjs';
-import { REMOTE_MODEL, remoteContext, remoteReadsImages, remoteRequest } from '../remote-llm.mjs';
+import { REMOTE_MODEL, learnRemoteContext, remoteContext, remoteReadsImages, remoteRequest } from '../remote-llm.mjs';
 import { APPROVAL_MODES, TOOLS, Processes, WebBrowser, allowRules, allowedBy, cleanRule, planAllows, fileStream, mcpInstructions, mcpTool, messageLanguage, needsApproval, parsePath, sameRule, searchFold, searchWords, sourcePath, terminalText, truncate } from './tools.mjs';
 import { McpManager, nativeMcpTools } from './mcp.mjs';
 import { Watchers, durationText, shortTime, tail, watchText } from './background.mjs';
@@ -36,7 +36,8 @@ import { runFfmpeg } from '../ffmpeg.mjs';
 import { attachmentText, readableKind } from '../attachments.mjs';
 import { wordHints } from '../prompt-translate.mjs';
 
-export const AGENT_STEPS = 40;
+/** Steps one message may take; 0 = no limit (the Stop button ends a run). */
+export const AGENT_STEPS = 0;
 /** Project rule files, read in the working folder and the folders above it (nearest first). */
 export const RULE_FILES = ['NEDESE.md', 'AGENTS.md', 'CLAUDE.md'];
 const RULE_FILE_LIMIT = 8000;
@@ -1889,9 +1890,43 @@ export class AgentManager {
    * object and mcp_tools showed the inputs cut at 600 characters). Only full-access chats; a server whose tool list
    * is not fetched yet in this run of the panel adds none until ensureMcp fetches it.
    */
+  /**
+   * MCP servers a chat on the remote model may not use (user request 18.12.2026: the NVIDIA agent stays apart from
+   * Claude, so the "claude" bridge is closed to it). panel-data\remote-blocked-mcp.json: { "servers": [...] };
+   * without the file: ["claude"]. Chats on the local model are not affected (Jarvis keeps its bridge).
+   */
+  blockedMcp(s) {
+    if (s?.model !== REMOTE_MODEL) return new Set();
+    let servers = ['claude'];
+    try {
+      const f = join(this.setting.dataRoot, 'remote-blocked-mcp.json');
+      if (existsSync(f)) {
+        const j = JSON.parse(readFileSync(f, 'utf8'));
+        if (Array.isArray(j?.servers)) servers = j.servers.map(String);
+      }
+    } catch {
+      /* a broken file keeps the default */
+    }
+    return new Set(servers);
+  }
+
+  /** this.mcp as a chat sees it: a blocked server's client throws, so no path (mcp_tools, call_mcp, mcp__ functions) reaches it. */
+  mcpFor(s) {
+    const blocked = this.blockedMcp(s);
+    if (!blocked.size) return this.mcp;
+    const mcp = this.mcp;
+    const view = Object.create(mcp);
+    view.client = (server) => {
+      if (blocked.has(String(server))) throw new Error(`MCP server "${server}" is closed to chats on the remote model.`);
+      return mcp.client(server);
+    };
+    view.servers = () => Object.fromEntries(Object.entries(mcp.servers()).filter(([k]) => !blocked.has(k)));
+    return view;
+  }
+
   mcpTools(s) {
     if (!s.full || !s.mcpLoaded?.length) return [];
-    const known = this.mcp.servers();
+    const known = this.mcpFor(s).servers();
     const out = [];
     for (const server of s.mcpLoaded) {
       const list = known[server] ? this.mcp.cachedTools(server) : null;
@@ -1906,7 +1941,7 @@ export class AgentManager {
    */
   mcpByName(s, name) {
     const m = /^mcp__(.+?)__(.+)$/.exec(String(name ?? ''));
-    if (!m || !s.full || !this.mcp.servers()[m[1]]) return null;
+    if (!m || !s.full || !this.mcpFor(s).servers()[m[1]]) return null;
     return mcpTool({ name, server: m[1], tool: m[2], description: '', params: { type: 'object', properties: {} }, annotations: null });
   }
 
@@ -1930,7 +1965,7 @@ export class AgentManager {
    */
   async loadMcp(s, server) {
     if (!s.full) throw new Error('MCP servers can be used only in a chat opened from this computer or with an API key.');
-    const client = this.mcp.client(server);
+    const client = this.mcpFor(s).client(server);
     const list = await client.toolList();
     if (!(s.mcpLoaded ?? []).includes(server)) s.mcpLoaded = [...(s.mcpLoaded ?? []), server];
     const { native, rest } = nativeMcpTools(server, list);
@@ -1985,7 +2020,7 @@ export class AgentManager {
     let lastText = '';
     while (true) {
       if (signal.aborted) throw new CancelError();
-      if (s.step >= limit) {
+      if (limit > 0 && s.step >= limit) {
         const m = `Step limit reached (${limit}). Write if you want me to continue.`;
         s.messages.push({ id: id(), role: 'assistant', content: m, panel: true, time: new Date().toISOString() });
         this.emit(s, 'text', { text: m, id: s.messages.at(-1).id, final: true, panel: true });
@@ -1993,6 +2028,8 @@ export class AgentManager {
       }
       this.takeInbox(s);
       await this.ensureMcp(s);
+      const remoteCfg = this.remoteFor(s);
+      if (remoteCfg) await learnRemoteContext(remoteCfg).catch(() => null);
       await this.contextFit(s, signal);
       // the tools of this chat (core + loaded) for every call: load_tools may have added some
       const r = await this.callModel(s, this.activeTools(s), signal);
@@ -2225,7 +2262,7 @@ export class AgentManager {
       chat: s,
       manager: this,
       processes: this.processes,
-      mcp: this.mcp,
+      mcp: this.mcpFor(s),
       skills: () => this.skills(),
       skillsChanged: () => { this.skillCache = null; },
       jobTypes: this.jobTypes,
@@ -2516,7 +2553,7 @@ ${project.instructions}` : ''}`);
     const rest = this.tools(s).filter((a) => !on.has(a.name));
     if (!rest.length) return '';
     // servers whose tools are not functions of this chat yet (load_tools with the name adds them)
-    const servers = Object.keys(this.mcp.servers()).filter((x) => !(s.mcpLoaded ?? []).includes(x));
+    const servers = Object.keys(this.mcpFor(s).servers()).filter((x) => !(s.mcpLoaded ?? []).includes(x));
     const label = {
       panel: 'panel jobs (image, video, voice, music, film, 3D, editing, training, data collection, page videos: a recorded demo of a website or of this panel) and the panel API',
       files: 'files',
@@ -2539,7 +2576,7 @@ ${project.instructions}` : ''}`);
    */
   async loadTools(s, names) {
     const permitted = this.tools(s);
-    const servers = this.mcp.servers();
+    const servers = this.mcpFor(s).servers();
     const found = [];
     const missing = [];
     const mcpLines = [];
