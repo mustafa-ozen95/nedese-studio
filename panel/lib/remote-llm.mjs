@@ -506,13 +506,13 @@ export async function remoteRequest(config, body, { signal = null, onChunk = nul
     // 18.12.2026, and both chats stopped; "Düzelt kalıcı"). Retry-After when the server gives one, else 5, 10, 20, 40,
     // then 60 s. A chat (it has a signal, so Stop ends the wait) waits as long as it takes; anything else gives up.
     if (retry && (r.code === 429 || r.code === 503) && (signal || waits < RETRY_WAITS)) {
-      await pause(retryDelay(r.retryAfter, Math.min(waits, 4)), signal);
+      await pause(retryDelay(r.retryAfter, waits), signal);
       waits += 1;
       continue;
     }
     // a gateway error is usually passing too, but not always: tried a limited number of times
     if (retry && signal && (r.code === 500 || r.code === 502 || r.code === 504) && faults < FAULT_WAITS) {
-      await pause(retryDelay(r.retryAfter, Math.min(faults, 4)), signal);
+      await pause(retryDelay(r.retryAfter, faults), signal);
       faults += 1;
       continue;
     }
@@ -533,13 +533,17 @@ const RETRY_WAITS = 8;
 /** How many times a request is sent again after a gateway error (500, 502, 504) or no connection: about 10 minutes. */
 const FAULT_WAITS = 12;
 
-/** Milliseconds to wait before try n+1: the server's Retry-After (seconds or a date, at most 2 minutes), else 5 s doubling up to 60 s. */
+/** Waits before each try again grow by 30 s: 30, 60, 90 s… (user, 18.12.2026: "30 saniyeden başla", "30 ar saniye koyarak gitsin"), at most 10 minutes. */
+const RETRY_STEP = 30000;
+const RETRY_MAX = 600000;
+
+/** Milliseconds to wait before try n+1: the server's Retry-After (seconds or a date, at most 2 minutes), else 30 s more each time. */
 export function retryDelay(retryAfter, n) {
   const sec = Number(retryAfter);
   if (retryAfter != null && retryAfter !== '' && Number.isFinite(sec)) return Math.min(120, Math.max(1, sec)) * 1000;
   const at = retryAfter ? Date.parse(retryAfter) : NaN;
   if (Number.isFinite(at)) return Math.min(120000, Math.max(1000, at - Date.now()));
-  return Math.min(60000, 5000 * 2 ** n) + Math.floor(Math.random() * 1000);
+  return Math.min(RETRY_MAX, RETRY_STEP * (n + 1)) + Math.floor(Math.random() * 1000);
 }
 
 /** A wait the chat's Stop ends at once. */
