@@ -1077,13 +1077,23 @@ export const TOOLS = [
         e = old.replace(/\r?\n/g, '\r\n');
         number = s.split(e).length - 1;
       }
-      if (!number) throw new Error('Old text not found in the file (it must match exactly; check with read_file first).');
+      // Only spacing differs (a formatter such as cargo fmt or prettier rewrapped the lines after the model read them,
+      // 19.12.2026: five edits in a row failed so and the chat stopped): one place that matches without whitespace
+      // and trailing commas is replaced
+      let loose = null;
+      if (!number && !g.all) {
+        loose = looseFind(s, old);
+        if (loose === 'many') throw new Error('Old text not found exactly, and without spacing differences it occurs in several places: give a longer text, copied from read_file.');
+        if (!loose) throw new Error(`Old text not found in the file (it must match exactly).${nearest(s, old)}`);
+      }
+      if (!number && !loose) throw new Error(`Old text not found in the file (it must match exactly).${nearest(s, old)}`);
       if (number > 1 && !g.all) throw new Error(`Old text occurs in ${number} places; give a longer/unique text or all: true.`);
-      const fresh = e !== old ? String(g.replace).replace(/\r?\n/g, '\r\n') : String(g.replace);
-      const after = g.all ? s.split(e).join(fresh) : s.replace(e, () => fresh);
+      const crlf = loose ? s.includes('\r\n') : e !== old;
+      const fresh = crlf ? String(g.replace).replace(/\r?\n/g, '\r\n') : String(g.replace);
+      const after = loose ? s.slice(0, loose.start) + fresh + s.slice(loose.end) : g.all ? s.split(e).join(fresh) : s.replace(e, () => fresh);
       writeFileSync(path, after, 'utf8');
       const edit = b.recordEdit?.(path, bytes, after) ?? null;
-      return fileResult(`Edited: ${path} (${g.all ? number : 1} places${edit ? `, +${edit.added} -${edit.removed} lines` : ''})`, path, after, edit);
+      return fileResult(`Edited: ${path} (${g.all ? number : 1} places${edit ? `, +${edit.added} -${edit.removed} lines` : ''})${loose ? ' [the old text matched only with different spacing: check the result with read_file]' : ''}`, path, after, edit);
     },
   },
   {
@@ -1881,3 +1891,57 @@ export function fileStream(path) {
 }
 
 export { extname };
+
+/** The text without whitespace and without commas that stand right before a closing bracket, with each kept char's index in the original. */
+function squeeze(t) {
+  const chars = [];
+  const at = [];
+  for (let i = 0; i < t.length; i++) {
+    if (/\s/.test(t[i])) continue;
+    chars.push(t[i]);
+    at.push(i);
+  }
+  // drop a comma whose next kept char closes a bracket (a formatter's trailing comma)
+  const keep = chars.map((c, i) => !(c === ',' && /[)\]}]/.test(chars[i + 1] ?? '')));
+  return { text: chars.filter((_, i) => keep[i]).join(''), at: at.filter((_, i) => keep[i]) };
+}
+
+/** Where old occurs in s when spacing and trailing commas are ignored: { start, end } for one place, 'many', or null. */
+export function looseFind(s, old) {
+  const o = squeeze(old).text;
+  if (o.length < 8) return null;
+  const f = squeeze(s);
+  const first = f.text.indexOf(o);
+  if (first < 0) return null;
+  if (f.text.indexOf(o, first + 1) >= 0) return 'many';
+  const start = f.at[first];
+  let end = f.at[first + o.length - 1] + 1;
+  // a trailing comma the formatter added right after the match stays with the old text
+  const tail = /^\s*,/.exec(s.slice(end));
+  if (tail && !/,\s*$/.test(old)) end += tail[0].length;
+  return { start, end };
+}
+
+/** The file's lines nearest the old text's first line, numbered, so the next try can copy them. */
+function nearest(s, old) {
+  const want = String(old).split(/\r?\n/).map((l) => l.trim()).find((l) => l.length >= 4);
+  if (!want) return ' Check with read_file first.';
+  const lines = s.split(/\r?\n/);
+  const key = want.replace(/\s+/g, '');
+  let best = -1;
+  let score = 0;
+  lines.forEach((l, i) => {
+    const t = l.replace(/\s+/g, '');
+    if (!t) return;
+    let n = 0;
+    while (n < t.length && n < key.length && t[n] === key[n]) n += 1;
+    if (n > score) {
+      score = n;
+      best = i;
+    }
+  });
+  if (best < 0 || score < Math.min(12, key.length)) return ' Check with read_file first.';
+  const from = Math.max(0, best - 3);
+  const part = lines.slice(from, best + 12).map((l, i) => `${from + i + 1}\t${l}`).join('\n');
+  return ` The closest place in the file now (copy the search text from here):\n${part.slice(0, 3000)}`;
+}

@@ -2574,13 +2574,14 @@ test('a tool the agent wrote but did not install: it is sent back once to instal
     assert.match(await TOOLS.find((t) => t.name === 'load_tools').run({ names: ['qrs-missing', 'qrs'] }, ctx), /"qrs" is a skill[\s\S]*Not available: qrs-missing/);
     mkdirSync(join(o.agent.setting.dataRoot, 'tools', 'plain'), { recursive: true });
     assert.match(await TOOLS.find((t) => t.name === 'load_tools').run({ names: ['plain'] }, ctx), /"plain" is a folder you wrote \(panel-data\\tools\\plain\), not a tool: an MCP server script in it becomes tools with add_mcp_server/);
-    // the same call with the same result: told at the second, stopped at the fourth (not 15 times to the step limit)
+    // the same call with the same result: told at the second, sent on to the next part from the third, stopped at the seventh (not 15 times to the step limit; user 19.12.2026: "Kalıcı düzelt")
     const s3 = await o.chat({ approvalMode: 'auto' });
     const r3 = await o.send(s3.id, 'repeat load');
     assert.match(r3.response, /^Stopped: the same load_tools call kept giving the same result/);
     const results = o.agent.get(s3.id).messages.filter((m) => m.role === 'tool');
-    assert.equal(results.length, 4);
+    assert.equal(results.length, 7);
     assert.match(results[1].content, /You made exactly this call before and got the same result/);
+    assert.match(results[2].content, /pick the next part that is not done yet/);
     // the panel's own texts (not the model's) are marked so the Turkish page translates them (user 10.10.2026: "Step
     // limit reached (40)" stayed English in a Turkish chat); the dictionary has them
     assert.equal(o.agent.get(s3.id).messages.at(-1).panel, true);
@@ -2689,7 +2690,7 @@ test('large work in parts: read_file says the range and what comes next first, w
     assert.match(shrink.response, /^Ended: Overwritten: /);
     assert.equal(readFileSync(join(cwd, 'shrunk.html'), 'utf8'), 'short\n', 'sent again, the shortening goes through');
     assert.ok(o.agent.get(s.id).messages.some((x) => x.role === 'tool' && x.error && x.content.startsWith('shrunk.html has 301 lines and this text has 2: writing it would delete the other 299 lines. To fix a few places, use edit_file. To write a new version in parts, write it to another file (e.g. shrunk.new.html,')), 'the first short write is refused');
-    // the same failing call: 2nd time "find another way", 3rd time "ask the user for an idea", then the user is asked
+    // the same failing call: 2nd time "find another way", 3rd to 5th "take a different way", from the 6th the user is asked
     // and the answer goes to the model (no empty repeats, no stop)
     const from = o.agent.get(s.id).messages.length;
     const againP = o.send(s.id, 'broken write');
@@ -2698,8 +2699,8 @@ test('large work in parts: read_file says the range and what comes next first, w
     assert.match(q.question, /^I could not do this: write_file failed again the same way \("Missing parameter: path/);
     assert.equal((await o.call(`/api/v1/chat/${s.id}/answer`, { method: 'POST', body: { id: q.id, answer: 'give the path first' } })).code, 200);
     await o.p.waitForState(() => o.agent.get(s.id).messages.some((x) => x.role === 'tool' && /The user answered: give the path first — follow this/.test(x.content)), 20000);
-    const results = o.agent.get(s.id).messages.slice(from).filter((x) => x.role === 'tool' && x.toolName === 'write_file').slice(0, 3);
-    assert.deepEqual(results.map((x) => [/find another way/.test(x.content), /ask the user with ask_user/i.test(x.content)]), [[false, false], [true, false], [false, true]]);
+    const results = o.agent.get(s.id).messages.slice(from).filter((x) => x.role === 'tool' && x.toolName === 'write_file').slice(0, 6);
+    assert.deepEqual(results.map((x) => [/find another way/.test(x.content), /Take a different way/.test(x.content)]), [[false, false], [true, false], [false, true], [false, true], [false, true], [false, false]]);
     await o.call(`/api/v1/chat/${s.id}/stop`, { method: 'POST' });
     await againP;
     // where nobody can answer (API, scheduled task) the turn ends with what failed

@@ -99,6 +99,15 @@ const token = (s) => Math.ceil(String(s ?? '').length / 3);
 /** Tools that are called again to see something change (a job, a command, a sub-agent): a repeat is not a loop. */
 const WAITING_TOOLS = new Set(['wait_job', 'command_output', 'agent_status', 'monitor', 'background', 'schedules', 'watch']);
 
+/** True when an answer ends by announcing its next step ("Şimdi X'e geçiyorum.", "Next I'll run the tests.") rather than a result or a question. */
+export function announcesNext(text) {
+  const t = String(text ?? '').trim();
+  if (!t || t.endsWith('?')) return false;
+  const last = t.split(/\n+/).filter((l) => l.trim()).at(-1).slice(-240);
+  return /(başlıyorum|geçiyorum|devam ediyorum|ilerliyorum|yazıyorum|ekliyorum|düzeltiyorum|çalıştırıyorum|kontrol ediyorum|yapacağım|başlayacağım|geçeceğim)(\s*[.!…:]|\s*$)/i.test(last)
+    || /\b(i'?ll|i will|let me|now i|next,? i|moving on to|starting (on |with )?(step|the))\b[^.!?]*[.!…:]*\s*$/i.test(last);
+}
+
 export function uninstalledTools(messages) {
   let start = messages.length;
   while (start > 0 && !(messages[start - 1].role === 'user' && !messages[start - 1].hidden)) start -= 1;
@@ -2082,6 +2091,16 @@ export class AgentManager {
         this.save(s);
         continue;
       }
+      // An answer that ends by saying what it starts next ("Adım 4'e başlıyorum.") with no tool call: three times per run
+      // the model is sent on to do it (user 19.12.2026: "Kalıcı düzelt"; the chats stopped after such answers)
+      if (!r.calls.length && (s.work.announced ?? 0) < 3 && announcesNext(r.text)) {
+        s.work.announced = (s.work.announced ?? 0) + 1;
+        s.messages.push({ id: id(), role: 'assistant', content: r.text, ...thought, time: new Date().toISOString() });
+        this.emit(s, 'text', { text: r.text, id: s.messages.at(-1).id, ...thought });
+        s.messages.push({ role: 'user', hidden: true, content: '[You said what you do next but made no tool call, so your turn would end here. Do it now: make the next tool call. Only if the whole task is done (or you need the user to decide), write the final answer instead.]', time: new Date().toISOString() });
+        this.save(s);
+        continue;
+      }
       if (!r.calls.length) {
         // pictures the answer shows from other sites are fetched into the gallery and shown from the panel (Gemma put
         // an i.redd.it address in its answer instead of calling show_image, 08.10.2026)
@@ -2133,14 +2152,16 @@ export class AgentManager {
           const key = createHash('sha1').update(`${c.name}\u0000${result.text.split('\n')[0].slice(0, 200)}`).digest('hex');
           const seen = (s.work.failures ??= new Map()).get(key) ?? 0;
           s.work.failures.set(key, seen + 1);
+          // (user 19.12.2026: "Kalıcı düzelt": long tasks stopped on a question after three same failures; the model is
+          // pushed to other ways first and the user is asked only after six)
           if (seen === 1) result.text += '\n[You made exactly this call before and it failed the same way. Do not repeat it: read the error and find another way (other input, another tool, another approach).]';
-          else if (seen === 2) result.text += `\n[This failed three times the same way. Do not try it again. ${s.canAsk !== false ? 'Ask the user with ask_user: say in two sentences what you tried and what failed, and ask for an idea; then follow the answer.' : 'Explain what you tried and what failed, and stop.'}]`;
-          else if (seen >= 3 && s.canAsk !== false) {
+          else if (seen >= 2 && seen <= 4) result.text += `\n[This failed ${seen + 1} times the same way. Do not try it again in this form. Take a different way: ${c.name === 'edit_file' ? 'read_file the exact lines again now (a formatter or an earlier edit may have changed them) and copy the search text from that output, use a shorter search text (one distinctive line), or write the whole small file with write_file' : 'check your assumptions with a read or a search, change the input, or use another tool'}. If this part cannot be done, leave it, note it for the final report and go on with the next part of the task.]`;
+          else if (seen >= 5 && s.canAsk !== false) {
             const first = result.text.split('\n')[0].slice(0, 300);
             const a = await this.askUser(s, `I could not do this: ${c.name} failed again the same way ("${first}"). I tried other ways too. How should I go on?`, [], signal, { panel: true });
             s.work.failures.delete(key);
             result.text += a.answered ? `\n[The user answered: ${a.answer} — follow this.]` : '\n[No answer from the user: stop and explain what failed.]';
-          } else if (seen >= 3) stopRepeating = true;
+          } else if (seen >= 5) stopRepeating = true;
         } else if (!WAITING_TOOLS.has(c.name) && !(c.name === 'panel_api' && String(c.input?.method ?? 'GET').toUpperCase() === 'GET')) {
           // The same call with the same result again (10.10.2026: load_tools of a skill name 15 times, the same pip
           // install 6 times, until the step limit): told at once, stopped at the fourth
@@ -2148,8 +2169,8 @@ export class AgentManager {
           const seen = (s.work.repeats ??= new Map()).get(key) ?? 0;
           s.work.repeats.set(key, seen + 1);
           if (seen === 1) result.text += '\n[You made exactly this call before and got the same result. Repeating it changes nothing: use the result and take the next step (another tool, other input), or answer.]';
-          else if (seen === 2) result.text += '\n[The same call gave the same result three times. Do not make it again: take another step, or tell the user what is done and what is not.]';
-          else if (seen >= 3) stopRepeating = true;
+          else if (seen >= 2 && seen <= 5) result.text += `\n[The same call gave the same result ${seen + 1} times. Do not make it again: you already have its result. Read the user's last instruction again, pick the next part that is not done yet and make its call now.]`;
+          else if (seen >= 6) stopRepeating = true;
         }
         s.messages.push({ role: 'tool', toolId: c.id, toolName: c.name, content: result.text, extra: result.extra ?? null, error: result.error ?? false, duration: Math.round((Date.now() - startedAt) / 1000), time: new Date().toISOString() });
         this.emit(s, 'tool_result', { id: c.id, name: c.name, text: result.text.slice(0, 4000), extra: result.extra ?? null, error: result.error ?? false, duration: Math.round((Date.now() - startedAt) / 1000) });
