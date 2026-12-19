@@ -232,7 +232,7 @@ export async function learnRemoteContext(config, timeoutMs = 20000) {
         json = JSON.parse(text);
       } catch {}
       const n = contextFromError(errorText(json, text, response.status)) ?? contextFromError(text);
-      if (n == null && (response.status === 429 || response.status >= 500)) return { retryAt: Date.now() + CONTEXT_RETRY_MS };
+      if (n == null && (response.status === 429 || response.status >= 500 || unavailable({ code: response.status, json: { error: { message: errorText(json, text, response.status) } } }))) return { retryAt: Date.now() + CONTEXT_RETRY_MS };
       return n;
     } catch {
       return { retryAt: Date.now() + CONTEXT_RETRY_MS };
@@ -552,7 +552,9 @@ export async function remoteRequest(config, body, { signal = null, onChunk = nul
     // Too many requests / overloaded: wait and send again (NVIDIA's free tier answered 429 with two chats at once,
     // 18.12.2026, and both chats stopped; "Düzelt kalıcı"). Retry-After when the server gives one, else 5, 10, 20, 40,
     // then 60 s. A chat (it has a signal, so Stop ends the wait) waits as long as it takes; anything else gives up.
-    if (retry && (r.code === 429 || r.code === 503) && (signal || waits < RETRY_WAITS)) {
+    // NVIDIA answers 400 "DEGRADED function cannot be invoked" while the model's own servers are down (19.12.2026,
+    // all chats stopped): that passes too, so it waits like an overloaded server instead of ending the chat.
+    if (retry && (r.code === 429 || r.code === 503 || unavailable(r)) && (signal || waits < RETRY_WAITS)) {
       await pause(retryDelay(r.retryAfter, waits), signal);
       waits += 1;
       continue;
@@ -573,6 +575,11 @@ export async function remoteRequest(config, body, { signal = null, onChunk = nul
     if (r.code !== 200) r.json.error.message = `The remote model answered HTTP ${r.code}: ${r.json.error.message}`;
     return r;
   }
+}
+
+/** A 400 that only says the model is out of service for now (NVIDIA's DEGRADED or INACTIVE function). */
+export function unavailable(r) {
+  return r.code === 400 && /\b(DEGRADED|INACTIVE)\b.*function|function.*\b(DEGRADED|INACTIVE)\b/i.test(r.json?.error?.message ?? '');
 }
 
 /** How many times a request refused for load (429, 503) is sent again (about five minutes of waiting in all). */
